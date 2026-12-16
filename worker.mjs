@@ -52,15 +52,20 @@ async function validSignature(body, header, secret) {
 function* messages(payload, page) {
   if (payload?.object !== "page" || !Array.isArray(payload.entry)) return;
   for (const entry of payload.entry) {
-    if (entry?.id !== page || !Array.isArray(entry.messaging)) continue;
-    for (const event of entry.messaging) {
-      const message = event?.message;
-      const psid = event?.sender?.id;
-      if (event?.recipient?.id !== page || message?.is_echo ||
-          typeof psid !== "string" || !/^[0-9]+$/.test(psid) ||
-          typeof message?.mid !== "string" || !message.mid) continue;
-      const sentMs = Number.isSafeInteger(event.timestamp) ? event.timestamp : null;
-      yield [page, message.mid, psid, sentMs, JSON.stringify(message)];
+    if (entry?.id !== page) continue;
+    const channels = [["messaging", entry.messaging], ["standby", entry.standby]];
+    for (const [channel, events] of channels) {
+      if (!Array.isArray(events)) continue;
+      for (const event of events) {
+        const message = event?.message;
+        const psid = event?.sender?.id;
+        if (event?.recipient?.id !== page || message?.is_echo ||
+            typeof psid !== "string" || !/^[0-9]+$/.test(psid) ||
+            typeof message?.mid !== "string" || !message.mid) continue;
+        const sentMs = Number.isSafeInteger(event.timestamp) ? event.timestamp : null;
+        const stored = channel === "standby" ? { ...message, onin_meta_channel: "standby" } : message;
+        yield [page, message.mid, psid, sentMs, JSON.stringify(stored)];
+      }
     }
   }
 }
