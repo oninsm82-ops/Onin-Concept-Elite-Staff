@@ -1,0 +1,17 @@
+{
+  "name": "onin-concept-elite-staff",
+  "main": "worker.mjs",
+  "compatibility_date": "2026-12-15",
+  "workers_dev": true,
+  "preview_urls": false,
+  "keep_vars": true,
+  "vars": {
+    "ONIN_META_PAGE_ID": "110592431798111"
+  },
+  "d1_databases": [
+    {
+      "binding": "ONIN_DB",
+      "database_name": "onin-messenger-inbox"
+    }
+  ]
+}
