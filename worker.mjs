@@ -139,13 +139,17 @@ async function inbox(request, env) {
 }
 
 // Narrow, read-only delivery for explicitly verified Quirino senders. Never acknowledge the general inbox here.
-const mentionTag = /(?:^|[\s,;:(!?])@oninconceptelitestaff(?=$|[\s,;:!?) ]|\.(?![\p{L}\p{N}_]))/iu;
-function tagged(message) {
+const mentionTag = /(?:^|[\s,;:(!?])@(?:oninconceptelitestaff|oninstaff)(?=$|[\s,;:!?) ]|\.(?![\p{L}\p{N}_]))/iu;
+function direct(message) {
   if (!message || typeof message.text !== "string" || message.is_echo || message.is_deleted ||
       message.is_unsupported || message.is_forwarded || message.forwarded || message.quick_reply ||
       message.is_bot_message || !["standby","messaging"].includes(message.onin_meta_channel ?? "messaging")) return false;
+  return Boolean(message.text.trim()) && message.text.length<=12000;
+}
+function tagged(message) {
+  if (!direct(message)) return false;
   return message.text.split("\n").some(line => !/^\s*[>"'“‘~—]/u.test(line) && mentionTag.test(line)) &&
-    /[\p{L}\p{N}]/u.test(message.text.replace(/@oninconceptelitestaff/gi, ""));
+    /[\p{L}\p{N}]/u.test(message.text.replace(/@(?:oninconceptelitestaff|oninstaff)/gi, ""));
 }
 
 async function mentions(request, env) {
@@ -177,21 +181,36 @@ async function mentions(request, env) {
       (secondary ? primary : !primary))
     return text("Sender not configured",403);
   const now=Date.now();
+  // A separate, authenticated request is issued only for an active, delivered proof.
+  // No other inbox is read or acknowledged. Only the workstation can link a reply to a job.
+  const feedback = options.mode === "proof_reply";
+  if (options.mode != null && !feedback) return text("Invalid mode",400);
+  if (feedback && (!Number.isSafeInteger(options.proof_ms) || options.proof_ms<=0 ||
+        options.proof_ms>=since || since>now || !Number.isSafeInteger(until) ||
+        until>now+60000 || until-since>86400000)) return text("Invalid proof window",400);
+  const narrow = feedback ? "" :
+    "AND (instr(lower(json_extract(message,'$.text')), '@oninconceptelitestaff')>0 "+
+    "OR instr(lower(json_extract(message,'$.text')), '@oninstaff')>0) ";
   const { results } = await env.ONIN_DB.prepare(
     "SELECT page,mid,psid,sent_ms,message FROM meta_inbox WHERE page=? AND psid=? "+
     "AND sent_ms>=? AND sent_ms<=? AND imported=0 AND message IS NOT NULL "+
-    "AND instr(lower(json_extract(message,'$.text')), '@oninconceptelitestaff')>0 "+
+    narrow+
     "ORDER BY sent_ms DESC,mid DESC LIMIT 50"
   ).bind(page,sender,Math.max(now-86400000,since),Math.min(now,until??now)).all();
   const rows=[];
   for (const row of results.reverse()) {
     const m=JSON.parse(row.message);
-    if (m.mid!==row.mid || !tagged(m)) continue;
+    if (m.mid!==row.mid || !direct(m)) continue;
+    if (feedback) {
+      // The tagged stream owns all commands. Quoted or malformed mentions cannot fall through.
+      if (/@(?:oninconceptelitestaff|oninstaff)/i.test(m.text) ||
+          /^\s*[>"'“‘~—]/u.test(m.text) || /^\s*LAYOUT NOW ON PROGRESS\s*$/i.test(m.text)) continue;
+    } else if (!tagged(m)) continue;
     rows.push({page,mid:row.mid,psid:sender,sent_ms:row.sent_ms,
       message:JSON.stringify({mid:row.mid,text:m.text,onin_meta_channel:m.onin_meta_channel??"messaging",
         attachments:(Array.isArray(m.attachments) ? m.attachments : []).map(a=>({type:a?.type??"other"}))})});
   }
-  return Response.json(rows,{headers:noCache});
+  return Response.json(rows,{headers:{...noCache,"X-ONIN-Filter":"paired-replies-v2"}});
 }
 
 export default {
