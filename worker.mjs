@@ -138,11 +138,57 @@ async function inbox(request, env) {
   return text("OK");
 }
 
+// Narrow, read-only delivery for the verified Quirino sender. Never acknowledge the general inbox here.
+const mentionTag = /(?:^|[\s,;:(!?])@oninconceptelitestaff(?=$|[\s,;:!?) ]|\.(?![\p{L}\p{N}_]))/iu;
+function tagged(message) {
+  if (!message || typeof message.text !== "string" || message.is_echo || message.is_deleted ||
+      message.is_unsupported || message.is_forwarded || message.forwarded || message.quick_reply ||
+      message.is_bot_message || !["standby","messaging"].includes(message.onin_meta_channel ?? "messaging")) return false;
+  return message.text.split("\n").some(line => !/^\s*[>"'“‘~—]/u.test(line) && mentionTag.test(line)) &&
+    /[\p{L}\p{N}]/u.test(message.text.replace(/@oninconceptelitestaff/gi, ""));
+}
+
+async function mentions(request, env) {
+  if (!env.ONIN_BRIDGE_TOKEN || !matchesSecret(request.headers.get("Authorization"), "Bearer "+env.ONIN_BRIDGE_TOKEN))
+    return text("Forbidden",403);
+  if (request.method !== "POST") return text("Method not allowed",405);
+  const page = env.ONIN_META_PAGE_ID;
+  if (!page || !env.ONIN_DB) return text("Wrong inbox",403);
+  const body = await readBody(request);
+  if (!body || body.length>1024) return text("Invalid selector",400);
+  let options;
+  try { options=JSON.parse(new TextDecoder().decode(body)); } catch { return text("Invalid selector",400); }
+  const {sender,since,until} = options ?? {};
+  if (typeof sender !== "string" || !/^[0-9]{1,25}$/.test(sender) || !Number.isSafeInteger(since) || since<0 ||
+      (until != null && (!Number.isSafeInteger(until) || until<since)))
+    return text("Invalid selector",400);
+  const digest = await crypto.subtle.digest("SHA-256",encoder.encode(page+"/"+sender));
+  const fingerprint = Array.from(new Uint8Array(digest), x=>x.toString(16).padStart(2,"0")).join("");
+  if (!matchesSecret(fingerprint,env.ONIN_ASSIGNED_SENDER_SHA256)) return text("Sender not configured",403);
+  const now=Date.now();
+  const { results } = await env.ONIN_DB.prepare(
+    "SELECT page,mid,psid,sent_ms,message FROM meta_inbox WHERE page=? AND psid=? "+
+    "AND sent_ms>=? AND sent_ms<=? AND imported=0 AND message IS NOT NULL "+
+    "AND instr(lower(json_extract(message,'$.text')), '@oninconceptelitestaff')>0 "+
+    "ORDER BY sent_ms DESC,mid DESC LIMIT 50"
+  ).bind(page,sender,Math.max(now-86400000,since),Math.min(now,until??now)).all();
+  const rows=[];
+  for (const row of results.reverse()) {
+    const m=JSON.parse(row.message);
+    if (m.mid!==row.mid || !tagged(m)) continue;
+    rows.push({page,mid:row.mid,psid:sender,sent_ms:row.sent_ms,
+      message:JSON.stringify({mid:row.mid,text:m.text,onin_meta_channel:m.onin_meta_channel??"messaging",
+        attachments:(Array.isArray(m.attachments) ? m.attachments : []).map(a=>({type:a?.type??"other"}))})});
+  }
+  return Response.json(rows,{headers:noCache});
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     try {
       if (url.pathname === "/webhook") return await webhook(request, url, env);
+      if (url.pathname === "/onin/mentions") return await mentions(request,env);
       if (url.pathname === "/onin/inbox") return await inbox(request, env);
       return text("Not found", 404);
     } catch {
