@@ -138,7 +138,7 @@ async function inbox(request, env) {
   return text("OK");
 }
 
-// Narrow, read-only delivery for the verified Quirino sender. Never acknowledge the general inbox here.
+// Narrow, read-only delivery for explicitly verified Quirino senders. Never acknowledge the general inbox here.
 const mentionTag = /(?:^|[\s,;:(!?])@oninconceptelitestaff(?=$|[\s,;:!?) ]|\.(?![\p{L}\p{N}_]))/iu;
 function tagged(message) {
   if (!message || typeof message.text !== "string" || message.is_echo || message.is_deleted ||
@@ -158,13 +158,24 @@ async function mentions(request, env) {
   if (!body || body.length>1024) return text("Invalid selector",400);
   let options;
   try { options=JSON.parse(new TextDecoder().decode(body)); } catch { return text("Invalid selector",400); }
-  const {sender,since,until} = options ?? {};
+  const {sender:selector,since,until} = options ?? {};
+  const secondary = selector === "secondary";
+  let sender = selector;
+  if (secondary) {
+    // This slot is disabled until its Page-scoped binding has been verified and configured privately.
+    const binding = /^([0-9]{1,25})\/([0-9]{1,25})$/.exec(env.ONIN_SECONDARY_SENDER ?? "");
+    if (!binding || binding[1] !== page || binding[2] === page) return text("Sender not configured",403);
+    sender = binding[2];
+  }
   if (typeof sender !== "string" || !/^[0-9]{1,25}$/.test(sender) || !Number.isSafeInteger(since) || since<0 ||
       (until != null && (!Number.isSafeInteger(until) || until<since)))
     return text("Invalid selector",400);
   const digest = await crypto.subtle.digest("SHA-256",encoder.encode(page+"/"+sender));
   const fingerprint = Array.from(new Uint8Array(digest), x=>x.toString(16).padStart(2,"0")).join("");
-  if (!matchesSecret(fingerprint,env.ONIN_ASSIGNED_SENDER_SHA256)) return text("Sender not configured",403);
+  const primary = matchesSecret(fingerprint,env.ONIN_ASSIGNED_SENDER_SHA256);
+  if (!/^[0-9a-f]{64}$/.test(env.ONIN_ASSIGNED_SENDER_SHA256 ?? "") ||
+      (secondary ? primary : !primary))
+    return text("Sender not configured",403);
   const now=Date.now();
   const { results } = await env.ONIN_DB.prepare(
     "SELECT page,mid,psid,sent_ms,message FROM meta_inbox WHERE page=? AND psid=? "+
