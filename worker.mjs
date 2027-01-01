@@ -99,6 +99,12 @@ async function webhook(request, url, env) {
     VALUES (?, ?, ?, ?, ?) ON CONFLICT (page, mid) DO NOTHING
   `);
   const inserts = Array.from(messages(payload, env.ONIN_META_PAGE_ID), (values) => put.bind(...values));
+  // Toril is intake only. Ignore ordinary DMs, echoes and forwarded content.
+  for (const values of messages(payload, torilPage)) {
+    const m = JSON.parse(values[4]);
+    if (values[2] !== torilPage && tagged(m) && Number.isSafeInteger(values[3]))
+      inserts.push(put.bind(...values));
+  }
   if (inserts.length) await env.ONIN_DB.batch(inserts);
   return text("OK");
 }
@@ -213,10 +219,46 @@ async function mentions(request, env) {
   return Response.json(rows,{headers:{...noCache,"X-ONIN-Filter":"paired-replies-v2"}});
 }
 
+const torilPage = "2030805063838372";
+// Only a digest is deployed. The separate read-only credential stays on the Toril PC.
+const torilDigest = "ada1c50bb22b68234e58a43d4a0a68baa5ac886c94417a88e806726b5747a158";
+
+async function torilTags(request, env) {
+  if (request.method !== "POST") return text("Method not allowed", 405);
+  const key = /^Bearer ([A-F0-9]{64})$/.exec(request.headers.get("Authorization") || "");
+  if (!key) return text("Forbidden", 403);
+  const digest = await crypto.subtle.digest("SHA-256", encoder.encode(key[1]));
+  const hex = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2,"0")).join("");
+  if (!matchesSecret(hex, torilDigest)) return text("Forbidden", 403);
+  const raw = await readBody(request);
+  if (!raw || raw.length > 512) return text("Bad selector", 400);
+  let opts;
+  try { opts = JSON.parse(new TextDecoder().decode(raw)); } catch { return text("Bad selector",400); }
+  const {pair, sender, after} = opts ?? {};
+  const reply = rows => Response.json({page:torilPage,rows},{headers:noCache});
+  if (typeof pair === "string" && /^[A-F0-9]{16}$/.test(pair)) {
+    const { results } = await env.ONIN_DB.prepare(
+      "SELECT DISTINCT psid FROM meta_inbox WHERE page=? AND sent_ms BETWEEN ? AND ? AND json_extract(message,'$.text')=? LIMIT 2"
+    ).bind(torilPage,Date.now()-1800000,Date.now()+60000,"@oninstaff TORIL "+pair).all();
+    return reply(results);
+  }
+  if (typeof sender !== "string" || !/^[0-9]{1,25}$/.test(sender) ||
+      !Number.isSafeInteger(after) || after < 0) return text("Bad selector",400);
+  const { results } = await env.ONIN_DB.prepare(
+    "SELECT rowid AS seq,mid,sent_ms,message FROM meta_inbox WHERE page=? AND psid=? AND rowid>? ORDER BY rowid LIMIT 50"
+  ).bind(torilPage,sender,after).all();
+  return reply(results.map(({seq,mid,sent_ms,message}) => {
+    const m = JSON.parse(message);
+    return {seq,mid,sent_ms,channel:m.onin_meta_channel ?? "messaging",text:m.text,
+      attachments:Array.isArray(m.attachments) ? m.attachments.map(a=>a?.type ?? "other") : []};
+  }));
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     try {
+      if (url.pathname === "/onin/toril/tags") return await torilTags(request, env);
       if (url.pathname === "/webhook") return await webhook(request, url, env);
       if (url.pathname === "/onin/mentions") return await mentions(request,env);
       if (url.pathname === "/onin/inbox") return await inbox(request, env);
